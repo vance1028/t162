@@ -10,17 +10,28 @@ router.use(authRequired);
 
 router.get('/', async (req, res, next) => {
   try {
-    const { canteenId, subsidyLevel, status, keyword } = req.query;
+    const { canteenId, subsidyLevel, status, keyword, withDiet } = req.query;
     const f = { subsidyLevel, status, keyword };
     if (canteenId !== undefined) f.canteenId = Number(canteenId);
-    return sendData(res, 200, await store.listElders(f));
+    const elders = await store.listElders(f);
+    if (withDiet === 'true' || withDiet === '1') {
+      for (const e of elders) {
+        e.allergens = await store.getElderAllergens(e.id);
+        e.restrictedTags = await store.getElderRestrictedTags(e.id);
+        e.conditions = await store.getElderConditions(e.id);
+      }
+    }
+    return sendData(res, 200, elders);
   } catch (e) { return next(e); }
 });
 
 router.get('/:id', async (req, res, next) => {
   try {
     const id = parseId(req.params.id);
-    const el = await store.getElderById(id);
+    const { withDiet } = req.query;
+    const el = (withDiet === 'true' || withDiet === '1')
+      ? await store.getElderWithDiet(id)
+      : await store.getElderById(id);
     if (!el) return sendError(res, 404, '长者档案不存在');
     return sendData(res, 200, el);
   } catch (e) { return next(e); }
@@ -52,6 +63,46 @@ router.delete('/:id', requireRole('ADMIN'), async (req, res, next) => {
     if (!(await store.getElderById(id))) return sendError(res, 404, '长者档案不存在');
     await store.deleteElder(id);
     return sendData(res, 200, { id });
+  } catch (e) { return next(e); }
+});
+
+router.get('/:id/diet', async (req, res, next) => {
+  try {
+    const id = parseId(req.params.id);
+    const el = await store.getElderWithDiet(id);
+    if (!el) return sendError(res, 404, '长者档案不存在');
+    return sendData(res, 200, {
+      allergens: el.allergens,
+      restrictedTags: el.restrictedTags,
+      conditions: el.conditions,
+    });
+  } catch (e) { return next(e); }
+});
+
+router.put('/:id/diet/allergens', requireRole('ADMIN', 'OPERATOR'), async (req, res, next) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!(await store.getElderById(id))) return sendError(res, 404, '长者档案不存在');
+    const { allergenIds } = req.body || [];
+    return sendData(res, 200, await store.setElderAllergens(id, allergenIds));
+  } catch (e) { return next(e); }
+});
+
+router.put('/:id/diet/restricted-tags', requireRole('ADMIN', 'OPERATOR'), async (req, res, next) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!(await store.getElderById(id))) return sendError(res, 404, '长者档案不存在');
+    const { tagIds } = req.body || [];
+    return sendData(res, 200, await store.setElderRestrictedTags(id, tagIds));
+  } catch (e) { return next(e); }
+});
+
+router.put('/:id/diet/conditions', requireRole('ADMIN', 'OPERATOR'), async (req, res, next) => {
+  try {
+    const id = parseId(req.params.id);
+    if (!(await store.getElderById(id))) return sendError(res, 404, '长者档案不存在');
+    const { conditionIds } = req.body || [];
+    return sendData(res, 200, await store.setElderConditions(id, conditionIds));
   } catch (e) { return next(e); }
 });
 

@@ -9,6 +9,9 @@ const canteensRouter = require('./routes/canteens');
 const eldersRouter = require('./routes/elders');
 const mealsRouter = require('./routes/meals');
 const ordersRouter = require('./routes/orders');
+const dishesRouter = require('./routes/dishes');
+const dietaryRouter = require('./routes/dietary');
+const menusRouter = require('./routes/menus');
 const { sendError } = require('./utils/http');
 
 function createApp() {
@@ -26,6 +29,9 @@ function createApp() {
   app.use('/api/elders', eldersRouter);
   app.use('/api/meals', mealsRouter);
   app.use('/api/orders', ordersRouter);
+  app.use('/api/dishes', dishesRouter);
+  app.use('/api/dietary', dietaryRouter);
+  app.use('/api/menus', menusRouter);
 
   app.use((req, res) => sendError(res, 404, '接口不存在'));
 

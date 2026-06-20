@@ -39,7 +39,17 @@ async function resetAll() {
   const conn = await getPool().getConnection();
   try {
     await conn.query('SET FOREIGN_KEY_CHECKS = 0');
-    for (const t of ['orders', 'meals', 'elders', 'canteens', 'users']) {
+    for (const t of [
+      'weekly_menu_items', 'weekly_menus',
+      'orders', 'meals',
+      'elder_conditions', 'elder_restricted_tags', 'elder_allergens',
+      'elders',
+      'condition_diet_limits', 'chronic_conditions',
+      'dish_tag_relations', 'dish_tags',
+      'dish_allergens', 'allergens',
+      'dishes',
+      'canteens', 'users',
+    ]) {
       await conn.query(`TRUNCATE TABLE ${t}`);
     }
     await conn.query('SET FOREIGN_KEY_CHECKS = 1');

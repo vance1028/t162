@@ -91,11 +91,13 @@ test('订餐：下单后核销，状态流转与重复核销拦截', async () =>
   const token = await loginAs('operator', 'operator123');
   const elders = (await request(app).get('/api/elders').set('Authorization', `Bearer ${token}`)).body.data;
   const meals = (await request(app).get('/api/meals').set('Authorization', `Bearer ${token}`)).body.data;
-  const meal = meals.find((m) => m.status === 'PUBLISHED');
+
+  const elderWang = elders.find(e => e.code === 'E-0001');
+  const mealFish = meals.find(m => m.dishName === '清蒸鲈鱼套餐');
   const order = await request(app).post('/api/orders').set('Authorization', `Bearer ${token}`)
-    .send({ elderId: elders[0].id, mealId: meal.id, diningType: 'DINE_IN', qty: 1 });
+    .send({ elderId: elderWang.id, mealId: mealFish.id, diningType: 'DINE_IN', qty: 1 });
   assert.strictEqual(order.status, 201, JSON.stringify(order.body));
-  assert.strictEqual(order.body.data.amountCents, meal.priceCents);
+  assert.strictEqual(order.body.data.amountCents, mealFish.priceCents);
   const oid = order.body.data.id;
 
   const serve1 = await request(app).post(`/api/orders/${oid}/serve`).set('Authorization', `Bearer ${token}`);
@@ -104,6 +106,105 @@ test('订餐：下单后核销，状态流转与重复核销拦截', async () =>
 
   const serve2 = await request(app).post(`/api/orders/${oid}/serve`).set('Authorization', `Bearer ${token}`);
   assert.strictEqual(serve2.status, 409, '已核销不能重复核销');
+});
+
+test('订餐冲突拦截：花生过敏老人不能点花生猪脚套餐', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const elders = (await request(app).get('/api/elders').set('Authorization', `Bearer ${token}`)).body.data;
+  const meals = (await request(app).get('/api/meals?withDish=true').set('Authorization', `Bearer ${token}`)).body.data;
+
+  const elderWang = elders.find(e => e.code === 'E-0001');
+  const mealPeanutPork = meals.find(m => m.dishName === '花生猪脚套餐');
+  const order = await request(app).post('/api/orders').set('Authorization', `Bearer ${token}`)
+    .send({ elderId: elderWang.id, mealId: mealPeanutPork.id, diningType: 'DINE_IN', qty: 1 });
+
+  assert.strictEqual(order.status, 409, '应拦截花生过敏老人点含花生的菜');
+  assert.strictEqual(order.body.data.blocked, true);
+  assert.ok(order.body.data.reason.includes('花生'));
+  assert.ok(Array.isArray(order.body.data.alternatives));
+  assert.ok(order.body.data.alternatives.length > 0, '应返回替代菜建议');
+});
+
+test('订餐冲突拦截：糖尿病老人不能点高糖奶黄包套餐，返回替代建议', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const elders = (await request(app).get('/api/elders').set('Authorization', `Bearer ${token}`)).body.data;
+  const meals = (await request(app).get('/api/meals?withDish=true').set('Authorization', `Bearer ${token}`)).body.data;
+
+  const elderZhao = elders.find(e => e.code === 'E-0002');
+  const mealSugarBun = meals.find(m => m.dishName === '奶黄包套餐');
+  const order = await request(app).post('/api/orders').set('Authorization', `Bearer ${token}`)
+    .send({ elderId: elderZhao.id, mealId: mealSugarBun.id, diningType: 'DINE_IN', qty: 1 });
+
+  assert.strictEqual(order.status, 409, '应拦截糖尿病老人点高糖餐');
+  assert.strictEqual(order.body.data.blocked, true);
+  assert.ok(order.body.data.reason.includes('糖') || order.body.data.reason.includes('糖尿病'));
+  assert.ok(order.body.data.alternatives.length > 0, '应返回替代菜建议');
+  const alternativeNames = order.body.data.alternatives.map(a => a.dishName);
+  assert.ok(alternativeNames.some(n => n === '清蒸鲈鱼套餐' || n === '清炒时蔬配杂粮饭'), '替代菜应包含低糖选项');
+});
+
+test('周菜单生成：自动生成一周7天营养均衡菜单', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const canteens = (await request(app).get('/api/canteens').set('Authorization', `Bearer ${token}`)).body.data;
+  const canteen = canteens.find(c => c.code === 'CT-CG-001');
+
+  const res = await request(app).post('/api/menus/generate').set('Authorization', `Bearer ${token}`)
+    .send({ canteenId: canteen.id, weekStart: '2026-06-29', budgetCents: 50000 });
+
+  assert.ok(res.status === 200 || res.status === 201, `状态码: ${res.status}, 响应: ${JSON.stringify(res.body)}`);
+  if (res.body.data && res.body.data.blockingIssues) {
+    const hardBlocks = res.body.data.blockingIssues.filter(b =>
+      b.type === 'no_available_dishes' || b.type === 'no_dishes' || b.type === 'budget');
+    assert.ok(hardBlocks.length === 0, `存在硬阻塞: ${JSON.stringify(hardBlocks)}`);
+  }
+  const menuData = res.body.data.menu || res.body.data;
+  assert.ok(menuData.items.length >= 7, '至少应排7天的菜');
+  assert.strictEqual(menuData.weekStart, '2026-06-29');
+  const dishIds = menuData.items.map(i => i.dishId);
+  const uniqueDishIds = new Set(dishIds);
+  assert.ok(uniqueDishIds.size >= 7, '菜品应有足够多样性');
+});
+
+test('预校验接口：提前检查订餐是否有冲突', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const elders = (await request(app).get('/api/elders').set('Authorization', `Bearer ${token}`)).body.data;
+  const meals = (await request(app).get('/api/meals?withDish=true').set('Authorization', `Bearer ${token}`)).body.data;
+
+  const elderLiu = elders.find(e => e.code === 'E-0004');
+  const mealShrimp = meals.find(m => m.dishName === '虾仁滑蛋饭');
+
+  const validate = await request(app).post('/api/orders/validate').set('Authorization', `Bearer ${token}`)
+    .send({ elderId: elderLiu.id, mealId: mealShrimp.id });
+
+  assert.strictEqual(validate.status, 200);
+  assert.strictEqual(validate.body.data.allowed, false, '海鲜过敏老人应被禁止点虾仁滑蛋饭');
+  assert.ok(validate.body.data.reason.includes('海鲜'));
+});
+
+test('菜品管理：查询菜品列表含营养与过敏原', async () => {
+  const token = await loginAs('viewer', 'viewer123');
+  const res = await request(app).get('/api/dishes').set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(res.status, 200);
+  assert.ok(res.body.data.length >= 10, '应有至少10道菜品');
+  const dish = res.body.data.find(d => d.code === 'D-0001');
+  assert.strictEqual(dish.name, '清蒸鲈鱼套餐');
+  assert.ok(dish.caloriesKcal > 0);
+  assert.ok(dish.proteinG > 0);
+  assert.ok(Array.isArray(dish.allergens));
+  assert.ok(dish.allergens.some(a => a.name === '海鲜'));
+  assert.ok(Array.isArray(dish.tags));
+});
+
+test('长者饮食档案：查询长者含完整饮食限制', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const elders = (await request(app).get('/api/elders?withDiet=true').set('Authorization', `Bearer ${token}`)).body.data;
+  const elderLiu = elders.find(e => e.code === 'E-0004');
+
+  assert.ok(Array.isArray(elderLiu.allergens));
+  assert.ok(elderLiu.allergens.some(a => a.allergenName === '海鲜'));
+  assert.ok(Array.isArray(elderLiu.conditions));
+  assert.ok(elderLiu.conditions.some(c => c.conditionName === '高血压'));
+  assert.ok(elderLiu.conditions.some(c => c.conditionName === '肾病'));
 });
 
 test('删除助餐点需要 admin，operator 被拒 403', async () => {

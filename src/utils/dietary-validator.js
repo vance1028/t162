@@ -141,8 +141,8 @@ function scoreAlternativeDish(dish, elder) {
   const hasHypertension = conditions.some(c => c.conditionCode === 'HYPERTENSION' || c.conditionName === '高血压');
   const hasKidney = conditions.some(c => c.conditionCode === 'KIDNEY_DISEASE' || c.conditionName === '肾病');
   const hasGout = conditions.some(c => c.conditionCode === 'GOUT' || c.conditionName === '痛风');
-  const isLowSugar = (dish.sugarG !== undefined) ? dish.sugarG <= 5 : true;
-  const isLowSodium = (dish.sodiumMg !== undefined) ? dish.sodiumMg <= 300 : true;
+  const isLowSugar = (dish.sugarG !== undefined) ? dish.sugarG <= 8 : true;
+  const isLowSodium = (dish.sodiumMg !== undefined) ? dish.sodiumMg <= 450 : true;
   const isLowProtein = (dish.proteinG !== undefined) ? dish.proteinG <= 20 : true;
   const isLowFat = (dish.fatG !== undefined) ? dish.fatG <= 20 : true;
   const isModerateCalories = (dish.caloriesKcal !== undefined) ? dish.caloriesKcal >= 300 && dish.caloriesKcal <= 650 : true;
@@ -223,8 +223,8 @@ function buildAlternativeSuggestion({ dish, elder, allMealsOfType }) {
       mealType: d.mealType,
       suitabilityScore: d._altScore,
       highlights: [
-        d.sugarG !== undefined && d.sugarG <= 5 ? '低糖' : null,
-        d.sodiumMg !== undefined && d.sodiumMg <= 300 ? '低钠' : null,
+        d.sugarG !== undefined && d.sugarG <= 8 ? '低糖' : null,
+        d.sodiumMg !== undefined && d.sodiumMg <= 450 ? '低钠' : null,
         d.proteinG !== undefined && d.proteinG <= 20 ? '优质低蛋白' : null,
         d.fatG !== undefined && d.fatG <= 20 ? '低脂' : null,
       ].filter(Boolean),

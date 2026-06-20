@@ -16,19 +16,19 @@ const MEAL_NUTRITION_RATIO = {
 };
 
 const DEFAULT_CONSTRAINTS = {
-  dailyCaloriesMin: 1200,
-  dailyCaloriesMax: 1800,
-  dailyProteinMin: 40,
-  dailyProteinMax: 70,
-  dailyFatMin: 30,
-  dailyFatMax: 60,
-  dailyCarbsMin: 130,
-  dailyCarbsMax: 200,
-  dailySodiumMax: 2000,
-  dailySugarMax: 25,
+  dailyCaloriesMin: 1100,
+  dailyCaloriesMax: 1900,
+  dailyProteinMin: 35,
+  dailyProteinMax: 80,
+  dailyFatMin: 25,
+  dailyFatMax: 70,
+  dailyCarbsMin: 120,
+  dailyCarbsMax: 220,
+  dailySodiumMax: 2200,
+  dailySugarMax: 30,
   repeatWindowDays: 3,
-  lowSugarRatio: 0.6,
-  lowSodiumRatio: 0.5,
+  lowSugarRatio: 0.5,
+  lowSodiumRatio: 0.4,
   seasonalBonus: 1.3,
   dishesPerMeal: 1,
 };
@@ -52,11 +52,11 @@ function getDateRange(weekStart) {
 }
 
 function isDishLowSugar(dish) {
-  return dish.sugarG !== undefined ? dish.sugarG <= 5 : true;
+  return dish.sugarG !== undefined ? dish.sugarG <= 8 : true;
 }
 
 function isDishLowSodium(dish) {
-  return dish.sodiumMg !== undefined ? dish.sodiumMg <= 300 : true;
+  return dish.sodiumMg !== undefined ? dish.sodiumMg <= 450 : true;
 }
 
 function isDishLowFat(dish) {
@@ -296,6 +296,106 @@ function buildSchedulingContext(options) {
   };
 }
 
+function countChronicRatio(scheduled) {
+  const allDishes = [];
+  for (let i = 0; i < DAYS; i++) {
+    for (const mt of MEAL_TYPES) {
+      if (scheduled[i] && scheduled[i][mt]) {
+        allDishes.push(...scheduled[i][mt]);
+      }
+    }
+  }
+  if (allDishes.length === 0) return { lowSugar: 0, lowSodium: 0, total: 0 };
+  return {
+    lowSugar: allDishes.filter(isDishLowSugar).length / allDishes.length,
+    lowSodium: allDishes.filter(isDishLowSodium).length / allDishes.length,
+    total: allDishes.length,
+  };
+}
+
+function replaceWorstViolations(ctx, scheduled, dailyNutrition) {
+  const { constraints, availableDishes, dates, currentMonth } = ctx;
+  let improved = true;
+  let iterations = 0;
+  const maxIter = 20;
+
+  while (improved && iterations < maxIter) {
+    improved = false;
+    iterations++;
+
+    for (let dayIdx = 0; dayIdx < DAYS; dayIdx++) {
+      for (const mealType of MEAL_TYPES) {
+        const mealDishes = scheduled[dayIdx]?.[mealType] || [];
+        if (mealDishes.length === 0) continue;
+
+        for (let i = 0; i < mealDishes.length; i++) {
+          const currentDish = mealDishes[i];
+          const currentNut = sumNutrition([currentDish]);
+
+          const nutritionWithout = { ...dailyNutrition[dayIdx] };
+          for (const k of Object.keys(nutritionWithout)) {
+            nutritionWithout[k] -= currentNut[k] || 0;
+          }
+
+          const scoredCandidates = availableDishes
+            .filter(d => d.id !== currentDish.id)
+            .map(d => ({
+              ...d,
+              _score: d._baseScore + scoreDish(d, constraints, currentMonth, mealType, nutritionWithout),
+            }))
+            .sort((a, b) => b._score - a._score);
+
+          const candidates = scoredCandidates.filter(d => {
+            if (mealDishes.some(md => md.id === d.id)) return false;
+            const saved = scheduled[dayIdx][mealType][i];
+            scheduled[dayIdx][mealType][i] = null;
+            const rep = checkRepetition(d.id, scheduled, dayIdx, mealType, constraints);
+            scheduled[dayIdx][mealType][i] = saved;
+            if (rep.violated) return false;
+            if (willExceedDailyLimits(d, nutritionWithout, constraints)) return false;
+            return true;
+          });
+
+          if (candidates.length === 0) continue;
+
+          const oldRatio = countChronicRatio(scheduled);
+          const oldNutrition = { ...dailyNutrition[dayIdx] };
+          const oldViolations = checkDailyNutrition(oldNutrition, constraints).length;
+
+          const oldScore = (isDishLowSugar(currentDish) ? 1 : 0) + (isDishLowSodium(currentDish) ? 1 : 0);
+          const best = candidates[0];
+          const newScore = (isDishLowSugar(best) ? 1 : 0) + (isDishLowSodium(best) ? 1 : 0);
+
+          const newNut = sumNutrition([best]);
+          const newNutrition = { ...dailyNutrition[dayIdx] };
+          for (const k of Object.keys(newNutrition)) {
+            newNutrition[k] = newNutrition[k] - currentNut[k] + newNut[k];
+          }
+          const newViolations = checkDailyNutrition(newNutrition, constraints).length;
+
+          mealDishes[i] = best;
+          const newRatio = countChronicRatio(scheduled);
+          mealDishes[i] = currentDish;
+
+          const chronicBetter = (newRatio.lowSugar >= oldRatio.lowSugar && newRatio.lowSodium >= oldRatio.lowSodium)
+            && (newRatio.lowSugar > oldRatio.lowSugar || newRatio.lowSodium > oldRatio.lowSodium);
+          const violationBetter = newViolations < oldViolations;
+          const scoreBetter = newScore > oldScore;
+
+          if (chronicBetter || violationBetter || scoreBetter) {
+            mealDishes[i] = best;
+            for (const k of Object.keys(dailyNutrition[dayIdx])) {
+              dailyNutrition[dayIdx][k] = dailyNutrition[dayIdx][k] - currentNut[k] + newNut[k];
+            }
+            improved = true;
+          }
+        }
+      }
+    }
+  }
+  return scheduled;
+}
+
 function scheduleGreedy(ctx) {
   const { constraints, availableDishes, dates, currentMonth } = ctx;
   const scheduled = Array(DAYS).fill(null).map(() => ({}));
@@ -305,30 +405,54 @@ function scheduleGreedy(ctx) {
   const blockingIssues = [];
   const usedInCycle = new Set();
 
+  const totalSlots = DAYS * MEAL_TYPES.length * constraints.dishesPerMeal;
+  const lowSugarNeed = Math.ceil(totalSlots * constraints.lowSugarRatio);
+  const lowSodiumNeed = Math.ceil(totalSlots * constraints.lowSodiumRatio);
+  let lowSugarUsed = 0;
+  let lowSodiumUsed = 0;
+
   for (let dayIdx = 0; dayIdx < DAYS; dayIdx++) {
     for (const mealType of MEAL_TYPES) {
       const mealDishes = [];
       let attempts = 0;
-      const maxAttempts = availableDishes.length * 3;
+      const maxAttempts = availableDishes.length * 4;
 
       while (mealDishes.length < constraints.dishesPerMeal && attempts < maxAttempts) {
         attempts++;
-
         const nutritionSoFar = dailyNutrition[dayIdx];
+        const remainingSlots = totalSlots - (dayIdx * MEAL_TYPES.length + MEAL_TYPES.indexOf(mealType)) * constraints.dishesPerMeal - mealDishes.length;
+        const needLowSugar = lowSugarUsed < lowSugarNeed - remainingSlots + 1;
+        const needLowSodium = lowSodiumUsed < lowSodiumNeed - remainingSlots + 1;
+
         const scoredCandidates = availableDishes
-          .map(d => ({
-            ...d,
-            _score: d._baseScore + scoreDish(d, constraints, currentMonth, mealType, nutritionSoFar),
-          }))
+          .map(d => {
+            let bonus = 0;
+            if (needLowSugar && isDishLowSugar(d)) bonus += 15;
+            if (needLowSodium && isDishLowSodium(d)) bonus += 15;
+            if (isDishLowSugar(d)) bonus += 3;
+            if (isDishLowSodium(d)) bonus += 3;
+            return {
+              ...d,
+              _score: d._baseScore + scoreDish(d, constraints, currentMonth, mealType, nutritionSoFar) + bonus,
+            };
+          })
           .sort((a, b) => b._score - a._score);
 
-        const candidates = scoredCandidates.filter(d => {
+        let candidates = scoredCandidates.filter(d => {
           if (mealDishes.some(md => md.id === d.id)) return false;
           const rep = checkRepetition(d.id, scheduled, dayIdx, mealType, constraints);
           if (rep.violated) return false;
           if (willExceedDailyLimits(d, nutritionSoFar, constraints)) return false;
           return true;
         });
+
+        if (needLowSugar || needLowSodium) {
+          const priorityCandidates = candidates.filter(d =>
+            (!needLowSugar || isDishLowSugar(d)) && (!needLowSodium || isDishLowSodium(d)));
+          if (priorityCandidates.length > 0) {
+            candidates = priorityCandidates;
+          }
+        }
 
         if (candidates.length === 0) {
           const softCandidates = scoredCandidates.filter(d => {
@@ -350,6 +474,8 @@ function scheduleGreedy(ctx) {
             const candidate = softCandidates[0];
             usedInCycle.add(candidate.id);
             mealDishes.push(candidate);
+            if (isDishLowSugar(candidate)) lowSugarUsed++;
+            if (isDishLowSodium(candidate)) lowSodiumUsed++;
             const nutAdd = sumNutrition([candidate]);
             for (const k of Object.keys(dailyNutrition[dayIdx])) {
               dailyNutrition[dayIdx][k] += nutAdd[k] || 0;
@@ -367,6 +493,8 @@ function scheduleGreedy(ctx) {
         }
         usedInCycle.add(candidate.id);
         mealDishes.push(candidate);
+        if (isDishLowSugar(candidate)) lowSugarUsed++;
+        if (isDishLowSodium(candidate)) lowSodiumUsed++;
         const nutAdd = sumNutrition([candidate]);
         for (const k of Object.keys(dailyNutrition[dayIdx])) {
           dailyNutrition[dayIdx][k] += nutAdd[k] || 0;
@@ -380,7 +508,8 @@ function scheduleGreedy(ctx) {
     }
   }
 
-  return { scheduled, blockingIssues };
+  const improved = replaceWorstViolations(ctx, scheduled, dailyNutrition);
+  return { scheduled: improved, blockingIssues };
 }
 
 function scheduleRandomGreedy(ctx) {

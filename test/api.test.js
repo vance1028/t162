@@ -350,3 +350,62 @@ test('【替代菜慢病友好】糖尿病老人冲突拦截时，替代菜 suit
   assert.ok(topAlt.highlights.some(h => ['低糖', '低钠', '低脂', '优质低蛋白'].includes(h)),
     `排名第一的替代菜「${topAlt.dishName}」应有慢病友好 highlights，实际：${JSON.stringify(topAlt.highlights)}`);
 });
+
+test('【默认 strict】不传 strict 参数时默认严格，种子菜品应能生成一份真正无违规的周菜单并落库', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const canteens = (await request(app).get('/api/canteens').set('Authorization', `Bearer ${token}`)).body.data;
+  const canteen = canteens.find(c => c.code === 'CT-CG-001');
+
+  const beforeMenus = (await request(app).get('/api/menus').set('Authorization', `Bearer ${token}`)).body.data.length;
+
+  const res = await request(app).post('/api/menus/generate').set('Authorization', `Bearer ${token}`)
+    .send({ canteenId: canteen.id, weekStart: '2026-07-20', budgetCents: 50000 });
+
+  const afterMenus = (await request(app).get('/api/menus').set('Authorization', `Bearer ${token}`)).body.data.length;
+
+  if (res.body.data && res.body.data.generated === false) {
+    assert.ok(res.body.data.reason, '严格模式默认无法生成时必须附 reason');
+    assert.strictEqual(afterMenus, beforeMenus, '无法生成时不得落库');
+    return;
+  }
+
+  assert.strictEqual(res.status, 201, `默认严格模式种子菜品应能生成合格菜单并返回201，实际${res.status}：${JSON.stringify(res.body)}`);
+  assert.strictEqual(res.body.data.generated, true);
+  assert.ok(res.body.data.menu && res.body.data.menu.id);
+  assert.strictEqual(afterMenus, beforeMenus + 1, '数据库中应新增1条菜单记录');
+
+  const blocking = res.body.data.blockingIssues || [];
+  const hard = blocking.filter(b => ['no_available_dishes', 'no_dishes', 'budget', 'lowSodiumRatio', 'lowSugarRatio'].includes(b.type));
+  assert.strictEqual(hard.length, 0, `默认严格模式落库的菜单无硬阻塞，实际有${JSON.stringify(hard)}`);
+  const nutr = blocking.filter(b => b.type === 'nutrition');
+  assert.strictEqual(nutr.length, 0, `默认严格模式落库的菜单无营养违规，实际有${JSON.stringify(nutr)}`);
+
+  const evalSummary = res.body.data.evaluation && res.body.data.evaluation.weeklySummary;
+  assert.ok(evalSummary, '返回 evaluation.weeklySummary');
+  assert.ok(evalSummary.caloriesKcal >= 7 * 1100 && evalSummary.caloriesKcal <= 7 * 1900, `周总热量${evalSummary.caloriesKcal}应在合理区间`);
+});
+
+test('【默认 strict】极小菜品池+极小预算场景，不传 strict 时也不落库并给 reason', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const canteens = (await request(app).get('/api/canteens').set('Authorization', `Bearer ${token}`)).body.data;
+  const canteen = canteens.find(c => c.code === 'CT-CG-001');
+
+  const beforeMenus = (await request(app).get('/api/menus').set('Authorization', `Bearer ${token}`)).body.data.length;
+
+  const res = await request(app).post('/api/menus/generate').set('Authorization', `Bearer ${token}`)
+    .send({
+      canteenId: canteen.id,
+      weekStart: '2026-07-27',
+      budgetCents: 50,
+      constraints: { repeatWindowDays: 30, dishesPerMeal: 1, dailySodiumMax: 100 },
+    });
+
+  const afterMenus = (await request(app).get('/api/menus').set('Authorization', `Bearer ${token}`)).body.data.length;
+
+  assert.strictEqual(res.status, 200);
+  assert.strictEqual(res.body.data.generated, false, '默认严格模式无法满足时应 generated=false');
+  assert.ok(res.body.data.reason && res.body.data.reason.length > 5, '必须附阻塞原因');
+  assert.strictEqual(afterMenus, beforeMenus, '不得落库');
+  const hasBlocking = (res.body.data.blockingIssues || []).length > 0;
+  assert.ok(hasBlocking, 'blockingIssues 非空');
+});

@@ -134,11 +134,54 @@ function validateDishForElder({ dish, elder }) {
   };
 }
 
+function scoreAlternativeDish(dish, elder) {
+  let score = 0;
+  const conditions = elder.conditions || [];
+  const hasDiabetes = conditions.some(c => c.conditionCode === 'DIABETES' || c.conditionName === '糖尿病');
+  const hasHypertension = conditions.some(c => c.conditionCode === 'HYPERTENSION' || c.conditionName === '高血压');
+  const hasKidney = conditions.some(c => c.conditionCode === 'KIDNEY_DISEASE' || c.conditionName === '肾病');
+  const hasGout = conditions.some(c => c.conditionCode === 'GOUT' || c.conditionName === '痛风');
+  const isLowSugar = (dish.sugarG !== undefined) ? dish.sugarG <= 5 : true;
+  const isLowSodium = (dish.sodiumMg !== undefined) ? dish.sodiumMg <= 300 : true;
+  const isLowProtein = (dish.proteinG !== undefined) ? dish.proteinG <= 20 : true;
+  const isLowFat = (dish.fatG !== undefined) ? dish.fatG <= 20 : true;
+  const isModerateCalories = (dish.caloriesKcal !== undefined) ? dish.caloriesKcal >= 300 && dish.caloriesKcal <= 650 : true;
+
+  if (hasDiabetes) {
+    if (isLowSugar) score += 10;
+    else score -= 5;
+    if (dish.sugarG !== undefined && dish.sugarG <= 3) score += 3;
+  }
+  if (hasHypertension) {
+    if (isLowSodium) score += 10;
+    else score -= 5;
+    if (dish.sodiumMg !== undefined && dish.sodiumMg <= 200) score += 3;
+  }
+  if (hasKidney) {
+    if (isLowProtein) score += 10;
+    else score -= 5;
+    if (dish.potassiumMg !== undefined && dish.potassiumMg <= 300) score += 3;
+  }
+  if (hasGout) {
+    if (dish.purineLevel !== 'HIGH') score += 5;
+  }
+  if (!conditions.length) {
+    if (isLowSugar) score += 2;
+    if (isLowSodium) score += 2;
+    if (isLowFat) score += 2;
+  }
+  if (isModerateCalories) score += 2;
+  if (isLowFat) score += 1;
+  score -= (dish.costCents || 0) / 2000;
+  return score;
+}
+
 function findAlternativeDishes({ targetDish, candidateDishes, elder, mealType }) {
   const candidates = candidateDishes.filter(d => {
     const result = validateDishForElder({ dish: d, elder });
     return result.isValid;
-  });
+  }).map(d => ({ ...d, _altScore: scoreAlternativeDish(d, elder) }))
+    .sort((a, b) => b._altScore - a._altScore);
 
   const sameType = candidates.filter(d => d.mealType === mealType || !d.mealType);
 
@@ -163,6 +206,13 @@ function buildAlternativeSuggestion({ dish, elder, allMealsOfType }) {
     mealType: dish.mealType,
   });
 
+  const conditions = elder.conditions || [];
+  const conditionNames = conditions.map(c => c.conditionName).filter(Boolean);
+  const suggestionMeta = {
+    total: result.alternatives.length,
+    prioritizedFor: conditionNames,
+  };
+
   return {
     ...result,
     suggestions: (result.alternatives || []).slice(0, 5).map(d => ({
@@ -171,7 +221,15 @@ function buildAlternativeSuggestion({ dish, elder, allMealsOfType }) {
       dishName: d.name,
       serveDate: d.serveDate,
       mealType: d.mealType,
+      suitabilityScore: d._altScore,
+      highlights: [
+        d.sugarG !== undefined && d.sugarG <= 5 ? '低糖' : null,
+        d.sodiumMg !== undefined && d.sodiumMg <= 300 ? '低钠' : null,
+        d.proteinG !== undefined && d.proteinG <= 20 ? '优质低蛋白' : null,
+        d.fatG !== undefined && d.fatG <= 20 ? '低脂' : null,
+      ].filter(Boolean),
     })),
+    suggestionMeta,
   };
 }
 

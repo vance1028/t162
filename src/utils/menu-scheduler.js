@@ -2,12 +2,18 @@
 
 /**
  * 周菜单编排器 —— 纯逻辑模块，无副作用。
- * 约束：营养均衡、不重样、慢病友好比例、成本预算、当季优先。
+ * 约束：营养均衡、不重样、慢病友好比例、成本预算、当季优先、餐别匹配。
  * 编排策略可插拔，方便替换算法。
  */
 
 const DAYS = 7;
 const MEAL_TYPES = ['BREAKFAST', 'LUNCH', 'DINNER'];
+
+const MEAL_NUTRITION_RATIO = {
+  BREAKFAST: { calories: 0.30, protein: 0.25, fat: 0.25, carbs: 0.35, sodium: 0.25, sugar: 0.30 },
+  LUNCH:     { calories: 0.40, protein: 0.40, fat: 0.40, carbs: 0.35, sodium: 0.40, sugar: 0.35 },
+  DINNER:    { calories: 0.30, protein: 0.35, fat: 0.35, carbs: 0.30, sodium: 0.35, sugar: 0.35 },
+};
 
 const DEFAULT_CONSTRAINTS = {
   dailyCaloriesMin: 1200,
@@ -53,7 +59,35 @@ function isDishLowSodium(dish) {
   return dish.sodiumMg !== undefined ? dish.sodiumMg <= 300 : true;
 }
 
-function scoreDish(dish, constraints, currentMonth) {
+function isDishLowFat(dish) {
+  return dish.fatG !== undefined ? dish.fatG <= 20 : true;
+}
+
+function isDishLight(dish) {
+  const tags = (dish.tags || []).map(t => t.name || '');
+  const tagStr = tags.join(',') + ',' + (dish.name || '');
+  const heavyKeywords = ['红烧', '炸', '烤', '辣', '麻', '酱', '卤', '猪脚', '肥肠', '肥肉'];
+  const lightKeywords = ['清', '蒸', '粥', '汤', '炖', '时蔬', '杂粮', '拌', '煮'];
+  let score = 0;
+  for (const kw of heavyKeywords) if (tagStr.includes(kw)) score -= 2;
+  for (const kw of lightKeywords) if (tagStr.includes(kw)) score += 2;
+  if (isDishLowFat(dish)) score += 2;
+  if ((dish.sodiumMg !== undefined) && dish.sodiumMg <= 250) score += 1;
+  return score >= 2;
+}
+
+function isDishBreakfastFriendly(dish) {
+  const tags = (dish.tags || []).map(t => t.name || '');
+  const tagStr = tags.join(',') + ',' + (dish.name || '');
+  const breakfastKeywords = ['粥', '包', '馒头', '面', '蛋', '奶', '豆浆', '汤', '杂粮', '早餐', '粥品', '包子', '花卷'];
+  let score = 0;
+  for (const kw of breakfastKeywords) if (tagStr.includes(kw)) score += 3;
+  if (isDishLowSugar(dish)) score += 2;
+  if ((dish.caloriesKcal !== undefined) && dish.caloriesKcal >= 250 && dish.caloriesKcal <= 550) score += 2;
+  return score >= 2;
+}
+
+function scoreDish(dish, constraints, currentMonth, mealType, dayNutritionSoFar) {
   let score = 0;
   if (isDishLowSugar(dish)) score += 2;
   if (isDishLowSodium(dish)) score += 2;
@@ -64,6 +98,51 @@ function scoreDish(dish, constraints, currentMonth) {
     }
   }
   score -= (dish.costCents || 0) / 1000;
+
+  if (mealType === 'BREAKFAST') {
+    if (isDishBreakfastFriendly(dish)) score += 5;
+  } else if (mealType === 'DINNER') {
+    if (isDishLight(dish)) score += 4;
+  } else if (mealType === 'LUNCH') {
+    if ((dish.caloriesKcal !== undefined) && dish.caloriesKcal >= 400) score += 2;
+    if ((dish.proteinG !== undefined) && dish.proteinG >= 15) score += 2;
+  }
+
+  if (dayNutritionSoFar) {
+    const ratio = MEAL_NUTRITION_RATIO[mealType] || MEAL_NUTRITION_RATIO.LUNCH;
+    const calBudget = constraints.dailyCaloriesMax * ratio.calories;
+    const proBudget = constraints.dailyProteinMax * ratio.protein;
+    const fatBudget = constraints.dailyFatMax * ratio.fat;
+    const sodBudget = constraints.dailySodiumMax * ratio.sodium;
+    const sugBudget = constraints.dailySugarMax * ratio.sugar;
+
+    if (dish.caloriesKcal !== undefined) {
+      const after = dayNutritionSoFar.caloriesKcal + dish.caloriesKcal;
+      if (after > constraints.dailyCaloriesMax) score -= (after - constraints.dailyCaloriesMax) / 10;
+      else if (dish.caloriesKcal > calBudget * 1.2) score -= 2;
+    }
+    if (dish.proteinG !== undefined) {
+      const after = dayNutritionSoFar.proteinG + Number(dish.proteinG);
+      if (after > constraints.dailyProteinMax) score -= 3;
+      else if (dish.proteinG > proBudget * 1.3) score -= 1;
+    }
+    if (dish.fatG !== undefined) {
+      const after = dayNutritionSoFar.fatG + Number(dish.fatG);
+      if (after > constraints.dailyFatMax) score -= 3;
+      else if (dish.fatG > fatBudget * 1.3) score -= 1;
+    }
+    if (dish.sodiumMg !== undefined) {
+      const after = dayNutritionSoFar.sodiumMg + dish.sodiumMg;
+      if (after > constraints.dailySodiumMax) score -= 4;
+      else if (dish.sodiumMg > sodBudget * 1.2) score -= 2;
+    }
+    if (dish.sugarG !== undefined) {
+      const after = dayNutritionSoFar.sugarG + Number(dish.sugarG);
+      if (after > constraints.dailySugarMax) score -= 4;
+      else if (dish.sugarG > sugBudget * 1.2) score -= 2;
+    }
+  }
+
   return score;
 }
 
@@ -78,6 +157,15 @@ function sumNutrition(dishes) {
     potassiumMg: acc.potassiumMg + (d.potassiumMg || 0),
     costCents: acc.costCents + (d.costCents || 0),
   }), { caloriesKcal: 0, proteinG: 0, fatG: 0, carbsG: 0, sodiumMg: 0, sugarG: 0, potassiumMg: 0, costCents: 0 });
+}
+
+function willExceedDailyLimits(dish, dayNutritionSoFar, constraints) {
+  if (dish.caloriesKcal !== undefined && dayNutritionSoFar.caloriesKcal + dish.caloriesKcal > constraints.dailyCaloriesMax * 1.15) return true;
+  if (dish.proteinG !== undefined && dayNutritionSoFar.proteinG + Number(dish.proteinG) > constraints.dailyProteinMax * 1.2) return true;
+  if (dish.fatG !== undefined && dayNutritionSoFar.fatG + Number(dish.fatG) > constraints.dailyFatMax * 1.2) return true;
+  if (dish.sodiumMg !== undefined && dayNutritionSoFar.sodiumMg + dish.sodiumMg > constraints.dailySodiumMax * 1.15) return true;
+  if (dish.sugarG !== undefined && dayNutritionSoFar.sugarG + Number(dish.sugarG) > constraints.dailySugarMax * 1.2) return true;
+  return false;
 }
 
 function checkDailyNutrition(nutrition, constraints) {
@@ -153,6 +241,7 @@ function checkChronicRatio(allScheduled, constraints) {
       actual: lowSugarActual,
       required: constraints.lowSugarRatio,
       missing: Math.ceil((constraints.lowSugarRatio - lowSugarActual) * allDishes.length),
+      detail: `低糖比例不达标：需要${Math.round(constraints.lowSugarRatio * 100)}%，实际${Math.round(lowSugarActual * 100)}%，还差${Math.ceil((constraints.lowSugarRatio - lowSugarActual) * allDishes.length)}道低糖菜品`,
     });
   }
   if (lowSodiumActual < constraints.lowSodiumRatio) {
@@ -161,6 +250,7 @@ function checkChronicRatio(allScheduled, constraints) {
       actual: lowSodiumActual,
       required: constraints.lowSodiumRatio,
       missing: Math.ceil((constraints.lowSodiumRatio - lowSodiumActual) * allDishes.length),
+      detail: `低钠比例不达标：需要${Math.round(constraints.lowSodiumRatio * 100)}%，实际${Math.round(lowSodiumActual * 100)}%，还差${Math.ceil((constraints.lowSodiumRatio - lowSodiumActual) * allDishes.length)}道低钠菜品`,
     });
   }
   return issues;
@@ -189,8 +279,8 @@ function buildSchedulingContext(options) {
 
   const availableDishes = (options.availableDishes || []).map(d => ({
     ...d,
-    _score: scoreDish(d, constraints, currentMonth),
-  })).sort((a, b) => b._score - a._score);
+    _baseScore: scoreDish(d, constraints, currentMonth),
+  }));
 
   const dates = getDateRange(options.weekStart);
 
@@ -202,12 +292,16 @@ function buildSchedulingContext(options) {
     weekEnd: dates[dates.length - 1],
     budgetCents: options.budgetCents || 0,
     canteenId: options.canteenId,
+    currentMonth,
   };
 }
 
 function scheduleGreedy(ctx) {
-  const { constraints, availableDishes, dates } = ctx;
+  const { constraints, availableDishes, dates, currentMonth } = ctx;
   const scheduled = Array(DAYS).fill(null).map(() => ({}));
+  const dailyNutrition = Array(DAYS).fill(null).map(() => ({
+    caloriesKcal: 0, proteinG: 0, fatG: 0, carbsG: 0, sodiumMg: 0, sugarG: 0, potassiumMg: 0, costCents: 0,
+  }));
   const blockingIssues = [];
   const usedInCycle = new Set();
 
@@ -215,25 +309,53 @@ function scheduleGreedy(ctx) {
     for (const mealType of MEAL_TYPES) {
       const mealDishes = [];
       let attempts = 0;
-      const maxAttempts = availableDishes.length * 2;
+      const maxAttempts = availableDishes.length * 3;
 
       while (mealDishes.length < constraints.dishesPerMeal && attempts < maxAttempts) {
         attempts++;
-        const candidates = availableDishes.filter(d => {
+
+        const nutritionSoFar = dailyNutrition[dayIdx];
+        const scoredCandidates = availableDishes
+          .map(d => ({
+            ...d,
+            _score: d._baseScore + scoreDish(d, constraints, currentMonth, mealType, nutritionSoFar),
+          }))
+          .sort((a, b) => b._score - a._score);
+
+        const candidates = scoredCandidates.filter(d => {
           if (mealDishes.some(md => md.id === d.id)) return false;
           const rep = checkRepetition(d.id, scheduled, dayIdx, mealType, constraints);
           if (rep.violated) return false;
+          if (willExceedDailyLimits(d, nutritionSoFar, constraints)) return false;
           return true;
         });
 
         if (candidates.length === 0) {
-          blockingIssues.push({
-            day: dates[dayIdx],
-            mealType,
-            issue: 'no_available_dishes',
-            detail: `无可用菜品（可能全部在${constraints.repeatWindowDays}天重复窗口内）`,
+          const softCandidates = scoredCandidates.filter(d => {
+            if (mealDishes.some(md => md.id === d.id)) return false;
+            const rep = checkRepetition(d.id, scheduled, dayIdx, mealType, constraints);
+            if (rep.violated) return false;
+            return true;
           });
-          break;
+
+          if (softCandidates.length === 0) {
+            blockingIssues.push({
+              type: 'no_available_dishes',
+              day: dates[dayIdx],
+              mealType,
+              detail: `${dates[dayIdx]} ${mealType === 'BREAKFAST' ? '早餐' : mealType === 'LUNCH' ? '午餐' : '晚餐'}无可用菜品（全部菜品在${constraints.repeatWindowDays}天重复窗口内或已选）`,
+            });
+            break;
+          } else {
+            const candidate = softCandidates[0];
+            usedInCycle.add(candidate.id);
+            mealDishes.push(candidate);
+            const nutAdd = sumNutrition([candidate]);
+            for (const k of Object.keys(dailyNutrition[dayIdx])) {
+              dailyNutrition[dayIdx][k] += nutAdd[k] || 0;
+            }
+            continue;
+          }
         }
 
         let candidate;
@@ -245,6 +367,10 @@ function scheduleGreedy(ctx) {
         }
         usedInCycle.add(candidate.id);
         mealDishes.push(candidate);
+        const nutAdd = sumNutrition([candidate]);
+        for (const k of Object.keys(dailyNutrition[dayIdx])) {
+          dailyNutrition[dayIdx][k] += nutAdd[k] || 0;
+        }
       }
 
       scheduled[dayIdx][mealType] = mealDishes;

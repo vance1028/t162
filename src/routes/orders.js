@@ -19,15 +19,6 @@ router.get('/', async (req, res, next) => {
   } catch (e) { return next(e); }
 });
 
-router.get('/:id', async (req, res, next) => {
-  try {
-    const id = parseId(req.params.id);
-    const o = await store.getOrderById(id);
-    if (!o) return sendError(res, 404, '订餐记录不存在');
-    return sendData(res, 200, o);
-  } catch (e) { return next(e); }
-});
-
 /** POST /api/orders —— 长者订餐（含饮食冲突校验与替代建议）。 */
 router.post('/', requireRole('ADMIN', 'OPERATOR'), async (req, res, next) => {
   try {
@@ -79,7 +70,7 @@ router.post('/', requireRole('ADMIN', 'OPERATOR'), async (req, res, next) => {
   } catch (e) { return next(e); }
 });
 
-/** POST /api/orders/validate —— 预校验订餐是否有冲突（不实际下单）。 */
+/** POST /api/orders/validate —— 预校验订餐是否有冲突（不实际下单）。静态路由需在 /:id 之前。 */
 router.post('/validate', requireRole('ADMIN', 'OPERATOR'), async (req, res, next) => {
   try {
     const { elderId, mealId } = req.body || {};
@@ -98,6 +89,15 @@ router.post('/validate', requireRole('ADMIN', 'OPERATOR'), async (req, res, next
 
     const result = validateOrder({ elder, meal, allMealsOfType });
     return sendData(res, 200, result);
+  } catch (e) { return next(e); }
+});
+
+router.get('/:id', async (req, res, next) => {
+  try {
+    const id = parseId(req.params.id);
+    const o = await store.getOrderById(id);
+    if (!o) return sendError(res, 404, '订餐记录不存在');
+    return sendData(res, 200, o);
   } catch (e) { return next(e); }
 });
 

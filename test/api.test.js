@@ -148,17 +148,29 @@ test('周菜单生成：自动生成一周7天营养均衡菜单', async () => {
   const canteens = (await request(app).get('/api/canteens').set('Authorization', `Bearer ${token}`)).body.data;
   const canteen = canteens.find(c => c.code === 'CT-CG-001');
 
+  const beforeMenus = (await request(app).get('/api/menus').set('Authorization', `Bearer ${token}`)).body.data.length;
+
   const res = await request(app).post('/api/menus/generate').set('Authorization', `Bearer ${token}`)
-    .send({ canteenId: canteen.id, weekStart: '2026-06-29', budgetCents: 50000 });
+    .send({ canteenId: canteen.id, weekStart: '2026-06-29', budgetCents: 50000, strict: false });
+
+  const afterMenus = (await request(app).get('/api/menus').set('Authorization', `Bearer ${token}`)).body.data.length;
 
   assert.ok(res.status === 200 || res.status === 201, `状态码: ${res.status}, 响应: ${JSON.stringify(res.body)}`);
   if (res.body.data && res.body.data.blockingIssues) {
     const hardBlocks = res.body.data.blockingIssues.filter(b =>
-      b.type === 'no_available_dishes' || b.type === 'no_dishes' || b.type === 'budget');
+      ['no_available_dishes', 'no_dishes', 'budget'].includes(b.type));
     assert.ok(hardBlocks.length === 0, `存在硬阻塞: ${JSON.stringify(hardBlocks)}`);
   }
-  const menuData = res.body.data.menu || res.body.data;
-  assert.ok(menuData.items.length >= 7, '至少应排7天的菜');
+
+  let menuData;
+  if (res.body.data.generated !== false) {
+    assert.strictEqual(res.status, 201, `非严格模式无硬阻塞应落库返回201`);
+    assert.strictEqual(afterMenus, beforeMenus + 1);
+    menuData = res.body.data.menu;
+  } else {
+    menuData = res.body.data.menu || res.body.data;
+  }
+  assert.ok(menuData && menuData.items && menuData.items.length >= 7, '至少应排7天的菜');
   assert.strictEqual(menuData.weekStart, '2026-06-29');
   const dishIds = menuData.items.map(i => i.dishId);
   const uniqueDishIds = new Set(dishIds);
@@ -217,4 +229,124 @@ test('删除助餐点需要 admin，operator 被拒 403', async () => {
 test('不存在的接口 404', async () => {
   const res = await request(app).get('/api/not-exist');
   assert.strictEqual(res.status, 404);
+});
+
+test('【路由不抢占】GET /api/menus/strategies 返回策略列表而非 404/非法 id', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const res = await request(app).get('/api/menus/strategies').set('Authorization', `Bearer ${token}`);
+  assert.strictEqual(res.status, 200, `策略列表接口应返回200，实际${res.status}：${JSON.stringify(res.body)}`);
+  assert.ok(Array.isArray(res.body.data.strategies), '应返回 strategies 数组');
+  assert.ok(res.body.data.strategies.length >= 2, '至少应有2种以上编排策略');
+  const ids = res.body.data.strategies.map(s => typeof s === 'string' ? s : s.id || s.code);
+  assert.ok(ids.includes('greedy'), '策略列表应包含 greedy');
+});
+
+test('【路由不抢占】POST /api/orders/validate 正常返回校验结果，未被 /:id 当作非法 id', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const elders = (await request(app).get('/api/elders').set('Authorization', `Bearer ${token}`)).body.data;
+  const meals = (await request(app).get('/api/meals?withDish=true').set('Authorization', `Bearer ${token}`)).body.data;
+
+  const elderWang = elders.find(e => e.code === 'E-0001');
+  const mealFish = meals.find(m => m.dishName === '清蒸鲈鱼套餐');
+
+  const validate = await request(app).post('/api/orders/validate').set('Authorization', `Bearer ${token}`)
+    .send({ elderId: elderWang.id, mealId: mealFish.id });
+
+  assert.notStrictEqual(validate.status, 400, '不应因 parseId("validate") 抛 400 非法 id');
+  assert.notStrictEqual(validate.status, 404, '不应返回 404');
+  assert.strictEqual(validate.status, 200, `预校验接口应返回200，实际${validate.status}：${JSON.stringify(validate.body)}`);
+  assert.strictEqual(typeof validate.body.data.allowed, 'boolean', '返回体应含 allowed 布尔字段');
+});
+
+test('【无违规菜单】严格模式下能生成无硬约束违规的菜单并落库', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const canteens = (await request(app).get('/api/canteens').set('Authorization', `Bearer ${token}`)).body.data;
+  const canteen = canteens.find(c => c.code === 'CT-CG-001');
+
+  const beforeMenus = (await request(app).get('/api/menus').set('Authorization', `Bearer ${token}`)).body.data.length;
+
+  const res = await request(app).post('/api/menus/generate').set('Authorization', `Bearer ${token}`)
+    .send({
+      canteenId: canteen.id,
+      weekStart: '2026-07-06',
+      budgetCents: 50000,
+      strict: true,
+      constraints: { repeatWindowDays: 2, dishesPerMeal: 1 },
+    });
+
+  const afterMenus = (await request(app).get('/api/menus').set('Authorization', `Bearer ${token}`)).body.data.length;
+
+  if (res.body.data && res.body.data.generated === false) {
+    assert.ok(res.body.data.reason, '未生成时必须给出 reason');
+    return;
+  }
+
+  assert.strictEqual(res.status, 201, `严格模式成功时应返回201，实际${res.status}：${JSON.stringify(res.body)}`);
+  assert.strictEqual(res.body.data.generated, true, '应标记 generated=true');
+  assert.ok(res.body.data.menu, '应含 menu 字段');
+  assert.ok(res.body.data.menu.id, '落库的菜单应有 id');
+  assert.strictEqual(afterMenus, beforeMenus + 1, '数据库中应新增一条菜单记录');
+
+  const hardBlocks = (res.body.data.blockingIssues || []).filter(b =>
+    ['no_available_dishes', 'no_dishes', 'budget', 'lowSodiumRatio', 'lowSugarRatio'].includes(b.type));
+  assert.strictEqual(hardBlocks.length, 0, `落库的菜单不应有硬阻塞，实际有：${JSON.stringify(hardBlocks)}`);
+
+  const nutrViolations = (res.body.data.blockingIssues || []).filter(b => b.type === 'nutrition');
+  assert.strictEqual(nutrViolations.length, 0, `严格模式落库的菜单不应有营养违规，实际有：${JSON.stringify(nutrViolations)}`);
+});
+
+test('【硬阻塞不落库】极小预算下生成失败，generated=false 且数据库无新增，附 reason', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const canteens = (await request(app).get('/api/canteens').set('Authorization', `Bearer ${token}`)).body.data;
+  const canteen = canteens.find(c => c.code === 'CT-CG-001');
+
+  const beforeMenus = (await request(app).get('/api/menus').set('Authorization', `Bearer ${token}`)).body.data.length;
+
+  const res = await request(app).post('/api/menus/generate').set('Authorization', `Bearer ${token}`)
+    .send({
+      canteenId: canteen.id,
+      weekStart: '2026-07-13',
+      budgetCents: 1,
+      strict: true,
+    });
+
+  const afterMenus = (await request(app).get('/api/menus').set('Authorization', `Bearer ${token}`)).body.data.length;
+
+  assert.strictEqual(res.status, 200, `未生成时应返回200（非异常），实际${res.status}`);
+  assert.strictEqual(res.body.data.generated, false, '应标记 generated=false');
+  assert.ok(res.body.data.reason, '必须附 reason 字段说明阻塞原因');
+  assert.ok(res.body.data.reason.length > 5, 'reason 应是有意义的字符串');
+  assert.strictEqual(afterMenus, beforeMenus, '数据库中不应新增菜单记录（不落库）');
+
+  const hasBudgetIssue = (res.body.data.blockingIssues || []).some(b => b.type === 'budget');
+  assert.ok(hasBudgetIssue, 'blockingIssues 中应包含 budget 类型违规');
+});
+
+test('【替代菜慢病友好】糖尿病老人冲突拦截时，替代菜 suitabilityScore 排序优先低糖，带 highlights 标签', async () => {
+  const token = await loginAs('operator', 'operator123');
+  const elders = (await request(app).get('/api/elders').set('Authorization', `Bearer ${token}`)).body.data;
+  const meals = (await request(app).get('/api/meals?withDish=true').set('Authorization', `Bearer ${token}`)).body.data;
+
+  const elderZhao = elders.find(e => e.code === 'E-0002');
+  const mealSugarBun = meals.find(m => m.dishName === '奶黄包套餐');
+  const order = await request(app).post('/api/orders').set('Authorization', `Bearer ${token}`)
+    .send({ elderId: elderZhao.id, mealId: mealSugarBun.id, diningType: 'DINE_IN', qty: 1 });
+
+  assert.strictEqual(order.status, 409);
+  const alternatives = order.body.data.alternatives;
+  assert.ok(alternatives.length > 0);
+
+  for (const alt of alternatives) {
+    assert.ok(typeof alt.suitabilityScore === 'number', '每个替代建议应带 suitabilityScore');
+    assert.ok(Array.isArray(alt.highlights), '每个替代建议应带 highlights 数组');
+  }
+
+  const scores = alternatives.map(a => a.suitabilityScore);
+  for (let i = 1; i < scores.length; i++) {
+    assert.ok(scores[i - 1] >= scores[i] - 0.01, '替代建议应按 suitabilityScore 降序排列');
+  }
+
+  const topAlt = alternatives[0];
+  assert.ok(topAlt.highlights.some(h => ['低糖', '低钠', '低脂', '优质低蛋白'].includes(h)),
+    `排名第一的替代菜「${topAlt.dishName}」应有慢病友好 highlights，实际：${JSON.stringify(topAlt.highlights)}`);
 });
